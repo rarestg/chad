@@ -192,12 +192,14 @@ def _cached_host(tmp_path):
     (snapshot / "config.json").parent.mkdir(parents=True)
     (snapshot / "config.json").write_text("{}")
     (snapshot / "model.safetensors").write_text("x")
-    first = gguf_pack.hub_spec(cli._HF_MODEL)[1]
-    names = [first, gguf_qwen4.table_path(first)]
-    names += [f"tokenizer-compat/{f}" for f in gguf_qwen4._TOKENIZER_FILES]
-    for name in names:
-        (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
-        (snapshot / name).write_text("{}")
+    spec = gguf_pack.hub_spec(cli._HF_MODEL)
+    if spec is not None:
+        first = spec[1]
+        names = [first, gguf_qwen4.table_path(first)]
+        names += [f"tokenizer-compat/{f}" for f in gguf_qwen4._TOKENIZER_FILES]
+        for name in names:
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+            (snapshot / name).write_text("{}")
 
     def cached_file(repo_id, filename):
         path = snapshot / filename

@@ -173,9 +173,9 @@ def test_pick_model_small_box_warns(monkeypatch, capsys, tmp_path):
     cli._pick_model(host=_host(None), local_model=no_local)
     check("unknown RAM warns 'undetectable'", "undetectable" in capsys.readouterr().err)
 
-    # At/above the target: silent.
-    cli._pick_model(host=_host(24.0), local_model=no_local)
-    check("24 GB box does not warn", capsys.readouterr().err == "")
+    # At/above the 32 GB target: silent.
+    cli._pick_model(host=_host(32.0), local_model=no_local)
+    check("32 GB box does not warn", capsys.readouterr().err == "")
 
 
 # A hub GGUF outside the Qwen4 repo: one file plus the drafter/tokenizer sidecar, the
@@ -184,10 +184,13 @@ _SIDECAR_GGUF = "unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q3_K_XL.gguf"
 
 
 def test_model_download_gb():
-    from chad import gguf_pack, gguf_qwen4
+    from chad import gguf_pack, gguf_qwen4, mlx_qwen4
     shipped = cli._model_download_gb(cli._HF_MODEL)
-    check("shipped file -> its first split plus the table", shipped == 15.1 + gguf_qwen4.TABLE_GB,
+    check("default 4-bit MLX repo -> 31.8 GB", shipped == mlx_qwen4.DEFAULT_DOWNLOAD_GB,
           shipped)
+    q4_gguf = cli._model_download_gb(gguf_qwen4.hub_file())
+    check("Qwen4 GGUF -> its first split plus the table",
+          q4_gguf == 15.1 + gguf_qwen4.TABLE_GB, q4_gguf)
     check("another quant of it is sized from the list",
           cli._model_download_gb(gguf_qwen4.hub_file("UD-IQ2_XXS")) == 11.9 + gguf_qwen4.TABLE_GB)
     check("a sidecar GGUF -> its size plus the sidecar",
@@ -198,30 +201,34 @@ def test_model_download_gb():
     check("a packed repo keeps the packed figure", cli._model_download_gb("some/repo") == 8.3)
 
 
-def test_default_model_is_a_hub_gguf():
-    """The shipped model is one of Unsloth's files, named inside their repo, and the
-    dev clone's local shortcut is the same file under models/."""
-    from chad import gguf_pack, gguf_qwen4
+def test_default_model_and_qwen4_hub_gguf():
+    """The fork defaults to 4-bit MLX Qwen4-35B-A3B; Unsloth's UD-IQ2_M GGUF stays valid."""
+    from chad import gguf_pack, gguf_qwen4, mlx_qwen4
+    check("default is the 4-bit MLX Qwen4 repo",
+          cli._HF_MODEL == mlx_qwen4.DEFAULT_HF_MODEL, cli._HF_MODEL)
+    check("local shortcut uses the repo basename",
+          cli._LOCAL_MODEL.endswith("Qwen4-35B-A3B-4bit-MTP"))
+    gguf_id = gguf_qwen4.hub_file()
     first = "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf"
-    check("default is owner/repo/dir/file.gguf",
-          gguf_pack.hub_spec(cli._HF_MODEL) == (gguf_qwen4.HUB_REPO, f"UD-IQ2_M/{first}"),
-          cli._HF_MODEL)
+    check("hub GGUF is owner/repo/dir/file.gguf",
+          gguf_pack.hub_spec(gguf_id) == (gguf_qwen4.HUB_REPO, f"UD-IQ2_M/{first}"),
+          gguf_id)
     check("it is the first split, with the table beside it",
-          gguf_qwen4.table_path(cli._HF_MODEL).endswith("-00002-of-00002.gguf"))
-    check("local shortcut is the same file", cli._LOCAL_MODEL.endswith(first))
+          gguf_qwen4.table_path(gguf_id).endswith("-00002-of-00002.gguf"))
 
 
 def test_cached_weights_complete_for_the_shipped_gguf():
-    """The shipped model is downloaded when both splits and the tokenizer files are
+    """The Qwen4 hub GGUF is downloaded when both splits and the tokenizer files are
     cached: the first split alone would fail at load for want of its table."""
     from chad import gguf_qwen4
+    gguf_id = gguf_qwen4.hub_file()
     have = set()
 
     def fake_cache(repo, filename):
         return f"/c/{filename}" if (repo, filename) in have else None
 
     def complete():
-        return cli._cached_weights_complete(cli._HF_MODEL, cached_file=fake_cache)
+        return cli._cached_weights_complete(gguf_id, cached_file=fake_cache)
 
     stem = "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M"
     check("nothing cached", complete() is False)
@@ -259,16 +266,18 @@ def test_cached_weights_complete_for_a_hub_gguf():
 def test_ensure_model_hub_gguf(monkeypatch, capsys, tmp_path):
     """Cached: returns without touching the network. Uncached at a TTY: names the
     download and its size, and a `n` aborts before any fetch."""
+    from chad import gguf_qwen4
+    gguf_id = gguf_qwen4.hub_file()
     monkeypatch.chdir(tmp_path)
     cached = cli.Host(cached_file=lambda repo, filename: f"/c/{filename}",
                       free_disk_gb=lambda path: 500.0,
                       stdin_isatty=lambda: True, ask=_Terminal("n").ask)
-    check("cached hub file returns", cli._ensure_model(cli._HF_MODEL, host=cached) is None)
+    check("cached hub file returns", cli._ensure_model(gguf_id, host=cached) is None)
     fresh = cli.Host(cached_file=lambda repo, filename: None,
                      free_disk_gb=lambda path: 500.0,
                      stdin_isatty=lambda: True, ask=_Terminal("n").ask)
     with pytest.raises(SystemExit):
-        cli._ensure_model(cli._HF_MODEL, host=fresh)
+        cli._ensure_model(gguf_id, host=fresh)
     err = capsys.readouterr().err
     check("names the file", "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf" in err, err)
     check("states the size of both splits", "~27 GB" in err, err)
@@ -285,6 +294,8 @@ def test_ensure_model_hub_gguf(monkeypatch, capsys, tmp_path):
 def test_hub_gguf_preflight_counts_the_converted_copy(monkeypatch, capsys, tmp_path):
     """The first start saves the converted model beside the pack, the file's size
     again: room for the download alone is not room for the model."""
+    from chad import gguf_qwen4
+    gguf_id = gguf_qwen4.hub_file()
     monkeypatch.chdir(tmp_path)
     tight = cli.Host(cached_file=lambda repo, filename: None,
                      free_disk_gb=lambda path: 20.0,          # > 14.4 + 2, < 14.4 + 13.2 + 2
@@ -299,9 +310,9 @@ def test_hub_gguf_preflight_counts_the_converted_copy(monkeypatch, capsys, tmp_p
         free_disk_gb=lambda path: 35.0,                       # > 26.6 + 2, < 26.6 + 15.1 + 2
         stdin_isatty=lambda: True, ask=_Terminal("n").ask)
     with pytest.raises(SystemExit):
-        cli._ensure_model(cli._HF_MODEL, host=roomy_for_the_files_only)
+        cli._ensure_model(gguf_id, host=roomy_for_the_files_only)
     err = capsys.readouterr().err
-    check("the shipped model counts its copy too", "not enough free disk" in err
+    check("the Qwen4 hub GGUF counts its copy too", "not enough free disk" in err
           and "~15 GB converted copy in ~/.cache/chad" in err, err)
 
 
@@ -340,7 +351,7 @@ def test_ensure_model_disk_preflight(monkeypatch, capsys, tmp_path):
     check("refused before the consent prompt", terminal.asked == [], terminal.asked)
     err = capsys.readouterr().err
     check("names the shortfall", "not enough free disk" in err, err)
-    check("names required space", "~27 GB" in err, err)
+    check("names required space", "~32 GB" in err, err)
     check("points at cache GC", "hf cache" in err, err)
 
 

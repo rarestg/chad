@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from types import FrameType
 from typing import TYPE_CHECKING, Callable, Optional, TypeVar
 
-from . import config, gguf_pack, gguf_qwen4, guardrails, levers
+from . import config, gguf_pack, gguf_qwen4, guardrails, levers, mlx_qwen4
 from .base_engine import BackendError
 from .diag import log
 
@@ -40,25 +40,17 @@ if TYPE_CHECKING:
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(_HERE))
 
-# The shipped model: Unsloth's UD-IQ2_M GGUF of Qwen4-35B-A3B, read from their repo as
-# it is. Qwen4-35B-A3B is mlx-lm's `qwen4_exp`: 40 layers (30 GatedDeltaNet + 10 sparse
-# attention), a 256-expert MoE that runs 8 experts and a shared one per token, hyper-
-# connections, and an n-gram table. Unsloth's quants are i-quants and K-quants fitted
-# against an importance matrix, which MLX's affine container cannot hold, so chad decodes
-# the GGUF blocks natively (gguf_qwen4.py, mlx_gguf.py). The file is two splits: the
-# model (15.1 GB, resident) and the n-gram table (11.5 GB, memory-mapped from disk, a
-# few rows read per token). The tokenizer is Qwen's own `tokenizer-compat` (13 MB).
-# The lighter quants (UD-IQ2_S 14.0, UD-IQ2_XS 13.0, UD-IQ2_XXS 11.9 GB) are one
-# `--model` away: `gguf_qwen4.hub_file("UD-IQ2_XXS")` is the spelling.
-_HF_MODEL = gguf_qwen4.hub_file()
-# A dev clone that already has both splits locally should use them rather than
-# re-download — prefer this path when present.
+# Default model on this fork: 4-bit MLX Qwen4-35B-A3B with bundled SplitMTP drafter
+# (`rapid-mlx/Qwen4-35B-A3B-4bit-MTP`). The ~10.7 GiB PLE n-gram table stays on SSD via
+# `F_NOCACHE` parallel preads (`mlx_qwen4.py`), leaving ~20.35 GB active Metal RAM and
+# requiring no GGUF conversion copy. Upstream's 2-bit `UD-IQ2_M` GGUF (`~15.2 GB` active,
+# recommended for 24 GB Macs) remains one `--model` away: `gguf_qwen4.hub_file()`.
+_HF_MODEL = mlx_qwen4.DEFAULT_HF_MODEL
+# A dev clone that already has local weights under models/ uses them instead of HF.
 _LOCAL_MODEL = os.path.join(_PROJECT_ROOT, "models", os.path.basename(_HF_MODEL))
-# chad targets 24 GB Apple Silicon and nothing smaller. Below this the model still
-# loads, but the context governor has little left to spend after ~15.1 GB of weights
-# and the prefill transient, so the window shrinks toward its floor. We warn and
-# proceed rather than refuse: the harness advises, the caller decides.
-_MIN_RAM_GB = 23.5
+# The 4-bit MLX + SSD PLE default targets 32 GB+ Apple Silicon (~20.4 GB weights + KV).
+# Below this we warn (pointing 24 GB boxes at UD-IQ2_M) and proceed.
+_MIN_RAM_GB = 30.0
 
 
 # These are the STRICT siblings of config.env_int/env_float: a non-numeric value raises
@@ -556,19 +548,21 @@ def _pick_model(spec=None, *, host: Host = HOST, local_model: str = _LOCAL_MODEL
     if ram is None or ram < _MIN_RAM_GB:
         got = "undetectable" if ram is None else f"{ram:.0f} GB"
         sys.stderr.write(
-            f"chad: RAM {got}, below the ~{_MIN_RAM_GB:.0f} GB chad is built for. The "
-            f"model needs ~15 GB resident plus its KV cache, so expect a small context "
-            f"window and possible thrashing. Proceeding.\n")
+            f"chad: RAM {got}, below the ~{_MIN_RAM_GB:.0f} GB target for the 4-bit MLX "
+            f"default (~20.4 GB resident + KV). On 24 GB Macs, pass "
+            f"--model {gguf_qwen4.hub_file()} for UD-IQ2_M (~15.2 GB). Proceeding.\n")
     return _resolve(local_model, _HF_MODEL), "default"
 
 
 def _model_download_gb(model_id):
     """Approximate download size in GiB (for the disk preflight and the confirm prompt
-    — display honesty, not accounting). A Qwen4 hub GGUF is its two splits
-    (`gguf_qwen4.hub_download_gb`; the shipped UD-IQ2_M is 15.1 + 11.5). Any other hub
-    GGUF is its file plus a sidecar (`gguf_pack.hub_download_gb`). An arbitrary
-    `--model` repo is unknowable ahead of the resolve, so it gets the figure of the
-    last packed default, ~7.2 GB of weights plus a bundled drafter."""
+    — display honesty, not accounting). The 4-bit MLX default is ~31.8 GB (loaded in
+    place, no converted copy). A Qwen4 hub GGUF is its two splits
+    (`gguf_qwen4.hub_download_gb`; UD-IQ2_M is 15.1 + 11.5). Any other hub GGUF is its
+    file plus a sidecar (`gguf_pack.hub_download_gb`). An arbitrary `--model` repo is
+    unknowable ahead of the resolve, so it gets the figure of the last packed default."""
+    if model_id == mlx_qwen4.DEFAULT_HF_MODEL:
+        return mlx_qwen4.DEFAULT_DOWNLOAD_GB
     if gguf_qwen4.is_hub_spec(model_id):
         return gguf_qwen4.hub_download_gb(model_id)
     if gguf_pack.hub_spec(model_id) is not None:

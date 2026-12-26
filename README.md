@@ -1,5 +1,14 @@
 # chad: a coding agent for your macbook pro
 
+> **Fork (`rarestg/chad` — 4-bit MLX + SSD PLE offload for 32 GB+ Apple Silicon)**
+>
+> Built on top of [`nathansutton/chad`](https://github.com/nathansutton/chad) with:
+> - **4-bit MLX `Qwen4-35B-A3B` default** (`rapid-mlx/Qwen4-35B-A3B-4bit-MTP`, `src/chad/mlx_qwen4.py`): loads MLX safetensors directly with zero GGUF conversion copy (`~30 GiB` disk), keeps `~20.35 GB` active Metal RAM, and offloads the `10.73 GiB` PLE n-gram table to SSD via 16-thread `F_NOCACHE` 4 KiB-aligned `pread()` + bounded 64 MiB hot-row cache + `ubc_evict`.
+> - **Native `SplitMTP` depth-7 drafter + quantized `DraftHead` + fused `gate_up`**, preserving `chad`'s 8-bit sparse KV cache (`17,600 B/tok`), compiled fastpath, and prefix reuse.
+> - **Qwen4 `THINK_CLOSE` KV-cache fix** (`probe_think_close` in `src/chad/base_engine.py`): probes the loaded tokenizer's actual `</think>` delimiter (`</think>` on Qwen4 vs `\n</think>\n\n` on Qwen3.8) + trailing-whitespace deferral on `| trim` templates + `_rewind_to` prefill accounting in `_sync_stats`.
+> - **Measured on Apple M6 (32 GB)** vs. upstream `UD-IQ2_M`: `1,169` vs `378 tok/s` cold prefill (**3.1×**), `5.5 s` vs `10.1 s` warm load, `49.7–52.8 tok/s` coding `--replay`, and **20.6% faster** (`740.7 s` vs `932.6 s`) with **30% fewer steps** (`55` vs `79`) on an 8-task coding suite.
+> - On 24 GB Macs, upstream `UD-IQ2_M` (`~15.2 GB` active) still works anytime via `--model unsloth/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf`.
+
 [![tests](https://github.com/nathansutton/chad/actions/workflows/tests.yml/badge.svg)](https://github.com/nathansutton/chad/actions/workflows/tests.yml)
 
 <img src="https://raw.githubusercontent.com/nathansutton/chad/main/docs/claude-vs-chad.jpg" width="50%" alt="Two staircase newel posts side by side: Claude is a hand-carved wooden horse head, chad is a scuffed plastic toy horse tied on with twine">

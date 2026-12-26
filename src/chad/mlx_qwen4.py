@@ -59,6 +59,10 @@ _FOLD_ONE = (
     "norm_conv.weight",
 )
 
+# Default 4-bit MLX Qwen4-35B-A3B checkpoint with bundled MTP drafter and PLE table.
+DEFAULT_HF_MODEL = "rapid-mlx/Qwen4-35B-A3B-4bit-MTP"
+DEFAULT_DOWNLOAD_GB = 31.8
+
 # Default bounded RAM cache for hot PLE n-gram rows (MiB). Set CHAD_PLE_CACHE_MB=0
 # to disable row caching and test pure F_NOCACHE SSD reads.
 DEFAULT_PLE_CACHE_MB = 64
@@ -68,7 +72,7 @@ _PROT_READ = 0x01
 _MAP_SHARED = 0x0001
 _MS_INVALIDATE = 0x0002
 _MMAP_FAILED = ctypes.c_void_p(-1).value
-_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_F_NOCACHE = 48  # Darwin fcntl(fd, F_NOCACHE, 1) constant from <sys/fcntl.h>
 
 _libc_lock = threading.Lock()
 _libc: Optional[ctypes.CDLL] = None
@@ -348,7 +352,7 @@ class _NoCachePLEReader:
 
         n_tok, n_heads = rows.shape
         keys: list[int] = []
-        raw_list: list[Optional[bytes]] = []
+        raw_list: list[bytes] = []
         miss_pos: dict[int, list[int]] = {}
         cur, prev, cap = self._cur, self._prev, self._gen_cap
 
@@ -374,7 +378,7 @@ class _NoCachePLEReader:
                         idx += 1
                         continue
                 self.misses += 1
-                raw_list.append(None)
+                raw_list.append(b"")
                 miss_pos.setdefault(k, []).append(idx)
                 idx += 1
 
@@ -399,7 +403,7 @@ class _NoCachePLEReader:
 
         total = n_tok * n_heads
         # Assemble contiguous packed buffers in one bytes join.
-        blob = b"".join(raw_list)  # type: ignore[arg-type]
+        blob = b"".join(raw_list)
         arr = np.frombuffer(blob, dtype=np.uint8).reshape(total, self._row_total_bytes)
         w_end = self.w_rb
         w_np = np.ascontiguousarray(arr[:, :w_end]).view(self.w_dtype).reshape(total, self.w_cols)
@@ -794,9 +798,18 @@ def _needs_fold_one(weights: dict[str, "mx.array"]) -> bool:
     ]
     if not anchors:
         return False
+    # SAFETY: mx.mean on a float32 tensor yields a float32 scalar whose .item() is float.
     means = sorted(cast(float, mx.mean(a.astype(mx.float32)).item()) for a in anchors)
     median = means[len(means) // 2]
     return median < 0.35
+
+
+def _load_safetensors(fpath: str) -> dict[str, "mx.array"]:
+    import mlx.core as mx
+
+    # SAFETY: mx.load() on a .safetensors path with default return_metadata=False
+    # always returns a mapping of tensor name -> mx.array.
+    return cast("dict[str, mx.array]", mx.load(fpath))
 
 
 # ---------------------------------------------------------------- entry point
@@ -861,7 +874,7 @@ def load_dir(
     raw_main: dict[str, mx.array] = {}
     raw_mtp: dict[str, mx.array] = {}
     for fpath in main_files:
-        shard = cast("dict[str, mx.array]", mx.load(fpath))
+        shard = _load_safetensors(fpath)
         for k, v in shard.items():
             if offload_ple and "ngram_embedding" in k:
                 continue
@@ -875,7 +888,7 @@ def load_dir(
 
     if want_mtp:
         for fpath in mtp_files:
-            shard = cast("dict[str, mx.array]", mx.load(fpath))
+            shard = _load_safetensors(fpath)
             for k, v in shard.items():
                 raw_mtp[k] = v
 
