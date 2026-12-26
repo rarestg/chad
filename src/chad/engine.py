@@ -184,7 +184,7 @@ def peek_kv_footprint(model_id: str) -> tuple:
         with open(cfg_path) as f:
             cfg = json.load(f)
         tc = cfg.get("text_config", cfg)
-        from . import gguf_qwen4
+        from . import gguf_qwen4, mlx_qwen4
         if gguf_qwen4.is_pack(cfg):
             # Mirror _resolve_kv_bits: 8-bit unless CHAD_KV_BITS says otherwise. The
             # first split is what loads, the table stays on disk.
@@ -193,6 +193,13 @@ def peek_kv_footprint(model_id: str) -> tuple:
             # The MTP block keeps rows too, when the file has one and it is loaded.
             mtp = int(cfg[gguf_qwen4.CONFIG_MTP]) > 0 and not config.flag("CHAD_NO_MTP")
             return (gguf_qwen4.kv_bytes_per_token(tc, bits, mtp), gguf_qwen4.file_size(cfg),
+                    bits)
+        if mlx_qwen4.is_mlx_qwen4(path, cfg):
+            env_bits = config.env_int("CHAD_KV_BITS", -1)
+            bits = env_bits if env_bits >= 0 else 8
+            mtp = mlx_qwen4.has_mtp_weights(path) and not config.flag("CHAD_NO_MTP")
+            return (gguf_qwen4.kv_bytes_per_token(tc, bits, mtp),
+                    mlx_qwen4.resident_weight_bytes(path, mtp=mtp),
                     bits)
         n_layers = int(tc.get("num_hidden_layers") or 0)
         types = tc.get("layer_types") or []
@@ -782,11 +789,12 @@ class Engine:
         # declare their own model_type. mlx-lm's affine loader would find the right
         # shapes, skip the activation transform and return garbage without erroring,
         # so they route to chad's own loader on the declared type.
-        from . import gguf_pack, gguf_qwen4, prism_pack
+        from . import gguf_pack, gguf_qwen4, mlx_qwen4, prism_pack
         prism = prism_pack.is_prism_pack(cfg)
+        is_mlx_q4 = mlx_qwen4.is_mlx_qwen4(str(model_path), cfg)
         # Both declare a model_type transformers has no model for; it warns while
         # picking the tokenizer class, about a model chad never asks it to build.
-        quiet = prism or gguf_qwen4.is_pack(cfg)
+        quiet = prism or gguf_qwen4.is_pack(cfg) or is_mlx_q4
         with (prism_pack.quiet_tokenizer_load(str(cfg.get("model_type", "")))
               if quiet else contextlib.nullcontext()):
             self.tok = load_tokenizer(model_path, eos_token_ids=eos)
@@ -815,6 +823,24 @@ class Engine:
             self._mtp = gguf_qwen4.has_mtp(self.model)
             # Qwen4 drafts with its own MTP block, never DFlash: memory on a 24 GB
             # Mac has no room for a second drafter.
+            self.dflash = False
+            self.mtp_num_draft = max(0, config.env_int("CHAD_MTP_DRAFT", self.mtp_num_draft))
+            if self._mtp and self.mtp_num_draft > 0:
+                self._draft_head = gguf_qwen4.draft_head(
+                    self.model, config.env_int("CHAD_MTP_HEAD", gguf_qwen4.DRAFT_HEAD_ROWS))
+            self._dflash_ladder = list(_MTP_ROUND_COSTS)
+            return
+        if is_mlx_q4:
+            want_mtp = self.mtp and not config.flag("CHAD_NO_MTP")
+            self.model = mlx_qwen4.load_dir(
+                str(model_path), cfg, mtp=want_mtp, override=override,
+                progress=self._note_load,
+            )
+            self._note_load("")
+            self.reasoning_effort_default = gguf_qwen4.REASONING_EFFORT_DEFAULT
+            self.reasoning_efforts = gguf_qwen4.REASONING_EFFORTS
+            self._qwen4 = True
+            self._mtp = gguf_qwen4.has_mtp(self.model)
             self.dflash = False
             self.mtp_num_draft = max(0, config.env_int("CHAD_MTP_DRAFT", self.mtp_num_draft))
             if self._mtp and self.mtp_num_draft > 0:
@@ -3315,7 +3341,10 @@ class _MTPDrafter:
         if residual is None:
             # Nothing read yet: the first position pairs with zeros, as in the
             # model's own forward.
-            residual = mx.zeros((1, 1, self.mtp.d * self.mtp.hc), dtype=self.embed.dtype)
+            embed_dtype = getattr(self.embed, "dtype", None)
+            if embed_dtype is None:
+                embed_dtype = self.embed.scales.dtype
+            residual = mx.zeros((1, 1, self.mtp.d * self.mtp.hc), dtype=embed_dtype)
         head = self.head
         if head is not None:
             # The pending token is the one the last verify chose itself: the only

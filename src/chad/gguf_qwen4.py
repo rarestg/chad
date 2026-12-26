@@ -907,22 +907,32 @@ def _compile_draft(mtp: "nn.Module", embed: "nn.Module") -> None:
 
     A draft is the block, its head and the output matrix, once per drafted token,
     and the stock graph builds each from a few hundred small ops in Python while
-    the GPU waits. Here the token's embedding, the two norms, `eh_proj` and the
-    attention-side hyper-connection are one traced call; the inject, the MoE side
-    and the head are another. The attention between them keeps its own path, as in
-    the decoder layers (its cache grows by an offset each step)."""
+    the GPU waits. Here the token's embedding, the two norms, `eh_proj` (or
+    `fc_embedding` + `fc_hidden` on MLX checkpoints) and the attention-side
+    hyper-connection are one traced call; the inject, the MoE side and the head
+    are another. The attention between them keeps its own path, as in the decoder
+    layers (its cache grows by an offset each step)."""
     import mlx.core as mx
     from mlx_lm.models.qwen4_exp.layers import _inject
     block = mtp.block
 
-    def front(token, residual):
-        e = mtp.enorm(embed(token))
-        B, S, _ = e.shape
-        e = mx.broadcast_to(e[:, :, None], (B, S, mtp.hc, mtp.d))
-        h = mtp.hnorm(residual).reshape(B, S, mtp.hc, mtp.d)
-        h = mtp.eh_proj(mx.concatenate([e, h], axis=-1)).reshape(B, S, -1)
-        x, inject = block.attn_hyper_connection(h)
-        return h, x, inject
+    if "fc_embedding" in mtp:
+        def front(token, residual):
+            e = mtp.fc_embedding(mtp.enorm(embed(token)))
+            B, S, _ = e.shape
+            h = mtp.fc_hidden(mtp.hnorm(residual).reshape(B, S, mtp.hc, mtp.d))
+            h = (h + e[:, :, None, :]).reshape(B, S, -1)
+            x, inject = block.attn_hyper_connection(h)
+            return h, x, inject
+    else:
+        def front(token, residual):
+            e = mtp.enorm(embed(token))
+            B, S, _ = e.shape
+            e = mx.broadcast_to(e[:, :, None], (B, S, mtp.hc, mtp.d))
+            h = mtp.hnorm(residual).reshape(B, S, mtp.hc, mtp.d)
+            h = mtp.eh_proj(mx.concatenate([e, h], axis=-1)).reshape(B, S, -1)
+            x, inject = block.attn_hyper_connection(h)
+            return h, x, inject
 
     def back(h, attended, inject):
         h = _inject(h, attended, inject)
@@ -940,18 +950,42 @@ def _fuse_gate_up(mlp: "nn.Module") -> None:
     the rows in flight). Each row's result is the same either way. `gate_proj` and
     `up_proj` become views of the fused weight, so no memory is added; wider
     inputs keep the two projections."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
     gate, up = mlp.gate_proj, mlp.up_proj
-    if not (gguf_pack.is_gguf_linear(gate) and gguf_pack.is_gguf_linear(up)):
+    if gguf_pack.is_gguf_linear(gate) and gguf_pack.is_gguf_linear(up):
+        try:
+            fused = gguf_pack.fuse_rows([gate, up])
+        except ValueError:              # the two roles are stored in different formats
+            return
+        n = gate.out_dims
+        mlp.gate_proj = gguf_pack.row_slice(fused, 0, n)
+        mlp.up_proj = gguf_pack.row_slice(fused, n, 2 * n)
+        mlp.gate_up = fused
+        mlp._gate_out_dims = n
+        mlp.__class__ = _fused_mlp_class(type(mlp))
         return
-    try:
-        fused = gguf_pack.fuse_rows([gate, up])
-    except ValueError:              # the two roles are stored in different formats
-        return
-    n = gate.out_dims
-    mlp.gate_proj = gguf_pack.row_slice(fused, 0, n)
-    mlp.up_proj = gguf_pack.row_slice(fused, n, 2 * n)
-    mlp.gate_up = fused
-    mlp.__class__ = _fused_mlp_class(type(mlp))
+    if (isinstance(gate, nn.QuantizedLinear) and isinstance(up, nn.QuantizedLinear)
+            and gate.bits == up.bits and gate.group_size == up.group_size
+            and gate.mode == up.mode and "bias" not in gate and "bias" not in up):
+        n = int(gate.weight.shape[0])
+        fused_q = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(fused_q)
+        fused_q.group_size = gate.group_size
+        fused_q.bits = gate.bits
+        fused_q.mode = gate.mode
+        fused_q.weight = mx.concatenate([gate.weight, up.weight], axis=0)
+        fused_q.scales = mx.concatenate([gate.scales, up.scales], axis=0)
+        if "biases" in gate and gate.biases is not None and up.biases is not None:
+            fused_q.biases = mx.concatenate([gate.biases, up.biases], axis=0)
+        else:
+            fused_q.biases = None
+        fused_q.freeze()
+        mx.eval(fused_q.parameters())
+        mlp.gate_up = fused_q
+        mlp._gate_out_dims = n
+        mlp.__class__ = _fused_mlp_class(type(mlp))
 
 
 _FUSED_MLP: dict = {}
@@ -966,7 +1000,7 @@ def _fused_mlp_class(base: type) -> type:
         def __call__(self, x):
             if x.shape[-2] > FAST_MAX_TOKENS:
                 return base.__call__(self, x)
-            gate, up = mx.split(self.gate_up(x), [self.gate_proj.out_dims], axis=-1)
+            gate, up = mx.split(self.gate_up(x), [self._gate_out_dims], axis=-1)
             return self.down_proj(nn.silu(gate) * up)
         cls = type(base.__name__, (base,), {"__call__": __call__})
         _FUSED_MLP[base] = cls
@@ -1287,6 +1321,23 @@ class DraftHead:
 
     def _slice(self, ids: "mx.array") -> "nn.Module":
         import mlx.core as mx
+        import mlx.nn as nn
+        if isinstance(self.full, nn.QuantizedLinear):
+            w = mx.contiguous(mx.take(self.full.weight, ids, axis=0))
+            s = mx.contiguous(mx.take(self.full.scales, ids, axis=0))
+            b = (mx.contiguous(mx.take(self.full.biases, ids, axis=0))
+                 if self.full.biases is not None else None)
+            mx.eval(w, s, ids, *([b] if b is not None else []))
+            sub = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+            nn.Module.__init__(sub)
+            sub.group_size = self.full.group_size
+            sub.bits = self.full.bits
+            sub.mode = self.full.mode
+            sub.weight = w
+            sub.scales = s
+            sub.biases = b
+            sub.freeze()
+            return sub
         w = mx.contiguous(mx.take(self.full.weight, ids, axis=0))
         mx.eval(w, ids)
         GGUFLinear, _ = gguf_pack._module_classes()
@@ -1347,11 +1398,13 @@ class DraftHead:
 
 def draft_head(model: "nn.Module", rows: int = DRAFT_HEAD_ROWS) -> Optional[DraftHead]:
     """The draft head for `model`, or None to draft over the whole output matrix:
-    `rows` of 0, no MTP block, an output matrix that is not in GGUF blocks, or a
-    ranked list that does not fit this vocabulary."""
+    `rows` of 0, no MTP block, an output matrix that is neither GGUF blocks nor
+    MLX QuantizedLinear, or a ranked list that does not fit this vocabulary."""
+    import mlx.nn as nn
     head = model.lm_head
-    if rows <= 0 or not has_mtp(model) or not gguf_pack.is_gguf_linear(head) \
-            or "gather" in head:
+    supported = ((gguf_pack.is_gguf_linear(head) and "gather" not in head)
+                 or (isinstance(head, nn.QuantizedLinear) and "bias" not in head))
+    if rows <= 0 or not has_mtp(model) or not supported:
         return None
     import numpy as np
     path = os.path.join(os.path.dirname(__file__), _DRAFT_VOCAB)
