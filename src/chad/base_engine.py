@@ -24,6 +24,73 @@ from typing import Any, Callable, Iterable, Optional, Protocol, runtime_checkabl
 # append-only cache; the llama path hands it back as an assistant-prefix continuation.
 THINK_CLOSE = "\n</think>\n\n"
 
+_PROBE_REASONING = "__CHAD_PROBE_REASONING__"
+_PROBE_CONTENT = "__CHAD_PROBE_CONTENT__"
+_MAX_WHITESPACE_DEFER = 8
+
+
+@dataclass(frozen=True)
+class ThinkCloseSpec:
+    """How the loaded chat template renders the boundary between reasoning and action.
+
+    `delimiter` is the exact string placed between `reasoning_content` and `content`
+    (`"</think>"` on Qwen4, `"\n</think>\n\n"` on Qwen3.8). `trims_reasoning` is True
+    when the template strips trailing whitespace from `reasoning_content` (`| trim`),
+    meaning a trailing newline right before `delimiter` would diverge on the next step's
+    re-render and force a full step rewind."""
+
+    delimiter: str = THINK_CLOSE
+    trims_reasoning: bool = False
+
+
+@runtime_checkable
+class _ChatTemplateTokenizer(Protocol):
+    @property
+    def apply_chat_template(self) -> Callable[..., object]: ...
+
+
+def probe_think_close(tok: Optional[_ChatTemplateTokenizer]) -> ThinkCloseSpec:
+    """Probe the loaded tokenizer's chat template once at load time for the exact
+    `</think>` close delimiter and whether it trims trailing reasoning whitespace.
+
+    Falls back to `ThinkCloseSpec(THINK_CLOSE, False)` when `tok` has no usable chat
+    template (dummy unit-test tokenizers, plain non-thinking templates, or errors)."""
+    if not isinstance(tok, _ChatTemplateTokenizer):
+        return ThinkCloseSpec()
+    try:
+        def _render(reasoning: str) -> str:
+            msgs = [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "reasoning_content": reasoning,
+                 "content": _PROBE_CONTENT},
+                {"role": "tool", "name": "bash", "content": "ok"},
+            ]
+            out = tok.apply_chat_template(
+                msgs, add_generation_prompt=True, enable_thinking=True, tokenize=False,
+            )
+            return out if isinstance(out, str) else ""
+
+        rendered = _render(_PROBE_REASONING)
+        r_idx = rendered.find(_PROBE_REASONING)
+        c_idx = rendered.find(_PROBE_CONTENT, r_idx + len(_PROBE_REASONING)) if r_idx >= 0 else -1
+        if r_idx < 0 or c_idx < 0:
+            return ThinkCloseSpec()
+        delim = rendered[r_idx + len(_PROBE_REASONING) : c_idx]
+        if "</think>" not in delim:
+            return ThinkCloseSpec()
+
+        # Detect `reasoning | trim`: if a trailing newline on reasoning disappears in
+        # the rendered output, the template trims reasoning whitespace.
+        ws_rendered = _render(_PROBE_REASONING + "\n")
+        ws_r = ws_rendered.find(_PROBE_REASONING)
+        ws_c = (ws_rendered.find(_PROBE_CONTENT, ws_r + len(_PROBE_REASONING))
+                if ws_r >= 0 else -1)
+        trims = (ws_r >= 0 and ws_c >= 0
+                 and ws_rendered[ws_r + len(_PROBE_REASONING) : ws_c] == delim)
+        return ThinkCloseSpec(delimiter=delim, trims_reasoning=trims)
+    except Exception:  # noqa: BLE001 — an unprobeable template must not break startup
+        return ThinkCloseSpec()
+
 
 @dataclass(frozen=True)
 class KVCheckpointRef:
@@ -53,22 +120,33 @@ class KVCheckpointRef:
 
 
 def think_ceiling_hit(text: str, n_tokens: int, ceiling: Optional[int],
-                      think_closed: Optional[bool] = None) -> bool:
+                      think_closed: Optional[bool] = None,
+                      trims_reasoning: bool = False) -> bool:
     """True when generation is still inside the auto-opened <think> block (no </think>
-    emitted yet) and has run past `ceiling` tokens — the close-and-continue trigger
-`ceiling` None/0 disables it (byte-identical to no ceiling). Pure so both
+    emitted yet) and has run past `ceiling` tokens — the close-and-continue trigger.
+    `ceiling` None/0 disables it (byte-identical to no ceiling). Pure so both
     engines share one definition and it is unit-testable without a model.
 
     Called once per decoded token by both engines, so the cheap token-count test runs
     FIRST: below the ceiling — which is almost always — this never touches `text` at all.
     `think_closed` lets a caller that already tracks the marker incrementally (see
     `TailWatch`) skip the scan entirely; None means "work it out from `text`", which is
-    the original behavior and what the unit tests exercise."""
+    the original behavior and what the unit tests exercise.
+
+    When `trims_reasoning` is True (e.g. Qwen4's `| trim` template), defer injection
+    by up to `_MAX_WHITESPACE_DEFER` tokens if `text` currently ends in whitespace so
+    the injected `</think>` doesn't sit after a trailing newline that the next prompt's
+    re-render would strip."""
     if not ceiling or n_tokens < ceiling:
         return False
     if think_closed is None:
         think_closed = "</think>" in text
-    return not think_closed
+    if think_closed:
+        return False
+    if (trims_reasoning and n_tokens < ceiling + _MAX_WHITESPACE_DEFER
+            and text and text[-1].isspace()):
+        return False
+    return True
 
 
 class TailWatch:

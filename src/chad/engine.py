@@ -68,7 +68,14 @@ except ImportError as _e:  # non-Apple host: remote backend only
 # importing mlx.core. Re-exported here so existing `from .engine import GenStats` keeps
 # working (bench.py, tests) — the class is unchanged.
 from . import config, suffix_reuse
-from .base_engine import THINK_CLOSE, GenStats, KVCheckpointRef, TailWatch, think_ceiling_hit
+from .base_engine import (
+    GenStats,
+    KVCheckpointRef,
+    TailWatch,
+    ThinkCloseSpec,
+    probe_think_close,
+    think_ceiling_hit,
+)
 from .diag import log
 
 # checkpoint filename prefixes (on the basename): the stable system+tools prefix every
@@ -642,6 +649,11 @@ class Engine:
     # Wall seconds the last `_sync_to` spent relocating (moving rows, reading gaps):
     # prefill work done before a decode loop starts its own prefill clock.
     _scr_s: float = field(init=False, default=0.0)
+    # What the last `_sync_to` spent in `_rewind_to` re-feeding tokens after a
+    # mid-turn divergence: (tokens re-fed, wall seconds). Folded into `_sync_stats`.
+    _rewind_last: tuple[int, float] = field(init=False, default=(0, 0.0))
+    # Template-probed `</think>` delimiter & whitespace-trimming behavior, set at load.
+    _think_close: ThinkCloseSpec = field(init=False, default=ThinkCloseSpec())
 
     def _read_config(self, repo):
         import json
@@ -716,6 +728,9 @@ class Engine:
             self.model_id = path
         self._model_path = path
         self._load_weights(path)
+        self._think_close = probe_think_close(self.tok)
+        log.info("think close delimiter: %r (trims_reasoning=%s)",
+                 self._think_close.delimiter, self._think_close.trims_reasoning)
         self._read_model_shape(path)
         _log_mlx_provenance()
         if self._qwen4:
@@ -1380,7 +1395,9 @@ class Engine:
         self._cached_ids = self._cached_ids[: snap["pos"]]
         refeed = list(target_ids[snap["pos"] : upto])
         if refeed:
+            t_rw = time.time()
             fed = self._prefill(refeed)
+            self._rewind_last = (fed, time.time() - t_rw)
             self._cached_ids = list(target_ids[: snap["pos"] + fed])
             if fed < len(refeed):
                 log.warning("REWIND re-feed stopped short (%d/%d): %d tokens resident",
@@ -1547,14 +1564,16 @@ class Engine:
         the time it spent is the start of `prefill_s`: each decode loop starts its
         prefill clock that much earlier."""
         relocated, read = self._scr_last
-        return GenStats(prompt_tokens=len(prompt_ids) - common + read,
-                        cached_tokens=common - read, relocated_tokens=relocated,
-                        prefill_s=self._scr_s)
+        rw_read, rw_s = self._rewind_last
+        total_read = read + rw_read
+        return GenStats(prompt_tokens=len(prompt_ids) - common + total_read,
+                        cached_tokens=common - total_read, relocated_tokens=relocated,
+                        prefill_s=self._scr_s + rw_s)
 
     def _progress_after_sync(self, on_progress):
         """`on_progress` for a decode loop's own prefill, carrying on the percentage
-        the gap reads of `_sync_to` began: both count toward the prompt's total."""
-        read = self._scr_last[1]
+        the gap/rewind reads of `_sync_to` began: both count toward the prompt's total."""
+        read = self._scr_last[1] + self._rewind_last[0]
         if on_progress is None or read == 0:
             return on_progress
         return lambda done, total: on_progress(read + done, read + total)
@@ -1568,6 +1587,7 @@ class Engine:
         (`_relocate_to`); the other tiers read nothing.
         """
         self._scr_last, self._scr_s = (0, 0), 0.0
+        self._rewind_last = (0, 0.0)
         common = 0
         for a, b in zip(self._cached_ids, target_ids):
             if a != b:
@@ -2074,7 +2094,8 @@ class Engine:
                         return "stop"
                     if should_stop and should_stop():
                         return "stop"
-                    if think_ceiling_hit(text, len(gen_ids), think_ceiling):
+                    if think_ceiling_hit(text, len(gen_ids), think_ceiling,
+                                         trims_reasoning=self._think_close.trims_reasoning):
                         return "ceiling"
                     if stop_condition is not None and stop_condition(text, len(gen_ids)):
                         stats.stop_condition_fired = True
@@ -2084,14 +2105,15 @@ class Engine:
             try:
                 if _decode(gen_prompt, max_tokens) == "ceiling":
                     # Inject </think> and keep decoding the action IN THE SAME STEP. One salvage
-                    # per step: once THINK_CLOSE is in `text`, think_ceiling_hit can't refire.
+                    # per step: once close_str is in `text`, think_ceiling_hit can't refire.
                     # It goes into `text` and `gen_ids` only when it is fed, since both must
                     # describe exactly what the cache holds: with no room left for it (or a
                     # stop requested) the turn ends inside the think instead.
-                    close_ids = list(self.tok.encode(THINK_CLOSE, add_special_tokens=False))
+                    close_str = self._think_close.delimiter
+                    close_ids = list(self.tok.encode(close_str, add_special_tokens=False))
                     if (len(gen_ids) + len(close_ids) < max_tokens
                             and not (should_stop and should_stop())):
-                        text += THINK_CLOSE
+                        text += close_str
                         gen_ids.extend(close_ids)
                         stats.salvaged = True
                         _decode(close_ids, max_tokens - len(gen_ids))
@@ -2678,8 +2700,9 @@ class Engine:
                 # Same salvage as the block path (this loop also runs at temp>0);
                 # a plain prefix-extension forward, no trim logic.
                 if (not stop and not stats.salvaged
-                        and think_ceiling_hit(detok.text, len(out_ids),
-                                              think_ceiling)):
+                        and think_ceiling_hit(
+                            detok.text, len(out_ids), think_ceiling,
+                            trims_reasoning=self._think_close.trims_reasoning)):
                     if pend_val is None:
                         pv = int(pend)
                         _mark_first()
@@ -2687,7 +2710,7 @@ class Engine:
                         if stop:
                             break
                         pend, pend_val = None, pv
-                    close_ids = list(self.tok.encode(THINK_CLOSE,
+                    close_ids = list(self.tok.encode(self._think_close.delimiter,
                                                      add_special_tokens=False))
                     y2 = mx.array([pend_val] + close_ids, dtype=mx.uint32)
                     hid2 = lm.model(y2[None], cache=mc)
@@ -3116,8 +3139,12 @@ class Engine:
                 # one forward (a plain prefix-extension — no trim/diff logic), emit
                 # them, catch the drafter up, and keep decoding the action.
                 if (not stats.salvaged
-                        and think_ceiling_hit(detok.text, len(out_ids), think_ceiling)):
-                    close_ids = list(self.tok.encode(THINK_CLOSE,
+                        and think_ceiling_hit(
+                            detok.text, len(out_ids), think_ceiling,
+                            think_closed=think_closed.hit,
+                            trims_reasoning=self._think_close.trims_reasoning)):
+                    close_str = self._think_close.delimiter
+                    close_ids = list(self.tok.encode(close_str,
                                                      add_special_tokens=False))
                     y2 = mx.array([y_val] + close_ids, dtype=mx.uint32)
                     with drafter.tapped():
@@ -3141,7 +3168,7 @@ class Engine:
                             if seg:
                                 on_token(seg)
                     stats.salvaged = True
-                    think_closed.feed(THINK_CLOSE)
+                    think_closed.feed(close_str)
                     # The freshly sampled token must be EMITTED here as well as
                     # made pending: the loop invariant is that the pending token is
                     # already in out_ids (it always enters as a committed bonus
@@ -3341,9 +3368,13 @@ class _MTPDrafter:
         if residual is None:
             # Nothing read yet: the first position pairs with zeros, as in the
             # model's own forward.
-            embed_dtype = getattr(self.embed, "dtype", None)
-            if embed_dtype is None:
-                embed_dtype = self.embed.scales.dtype
+            import mlx.nn as nn
+
+            embed_dtype = (
+                self.embed.scales.dtype
+                if isinstance(self.embed, nn.QuantizedEmbedding)
+                else self.embed.dtype
+            )
             residual = mx.zeros((1, 1, self.mtp.d * self.mtp.hc), dtype=embed_dtype)
         head = self.head
         if head is not None:

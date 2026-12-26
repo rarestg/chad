@@ -45,13 +45,15 @@ import urllib.request
 from typing import TYPE_CHECKING, Callable, Generator, Optional
 
 from .base_engine import (
-    THINK_CLOSE,
     BackendError,
     GenStats,
     KVCheckpointRef,
     TailWatch,
+    ThinkCloseSpec,
+    probe_think_close,
     think_ceiling_hit,
 )
+from .diag import log
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -164,6 +166,7 @@ class CompletionEngine:
         # would live on the server's disk, out of our reach.
         self.cache_dir: Optional[str] = None
         self.kv_bytes_per_token: float = 0.0   # cli's RAM-aware ctx sizing reads this
+        self._think_close: ThinkCloseSpec = ThinkCloseSpec()
 
     # -- lifecycle --------------------------------------------------------
 
@@ -174,6 +177,9 @@ class CompletionEngine:
         t0 = time.time()
         from transformers import AutoTokenizer  # heavy import; defer to actual use
         self.tok = AutoTokenizer.from_pretrained(self._tokenizer_id)
+        self._think_close = probe_think_close(self.tok)
+        log.info("think close delimiter: %r (trims_reasoning=%s)",
+                 self._think_close.delimiter, self._think_close.trims_reasoning)
         if not self.effective_ctx:
             # An explicitly pinned window means NO probe: an operator who pinned
             # everything shouldn't wait on a socket timeout to start.
@@ -360,8 +366,10 @@ class CompletionEngine:
                         # this request and re-request with the force-closed ids appended
                         # (below). Checked before stop_condition so the high pathological
                         # ceiling salvages rather than ending the step.
-                        if think_ceiling_hit(text, n_out, think_ceiling,
-                                             think_closed=think_closed):
+                        if think_ceiling_hit(
+                                text, n_out, think_ceiling,
+                                think_closed=think_closed,
+                                trims_reasoning=self._think_close.trims_reasoning):
                             salvage_here = True
                             break
                         if stop_condition is not None and stop_condition(text, n_out):
@@ -403,12 +411,13 @@ class CompletionEngine:
             # reuses the common prefix (no detokenize — this backend is token-native).
             if self.tok is None:
                 raise RuntimeError("generate() needs the tokenizer that load() brings up")
-            close_ids = list(self.tok.encode(THINK_CLOSE, add_special_tokens=False))
-            text += THINK_CLOSE
+            close_str = self._think_close.delimiter
+            close_ids = list(self.tok.encode(close_str, add_special_tokens=False))
+            text += close_str
             # The injected close is part of the text the watchers are tracking; feed it
             # or the continuation re-trips the ceiling it was meant to resolve.
-            think_watch.feed(THINK_CLOSE)
-            stop_watch.feed(THINK_CLOSE)
+            think_watch.feed(close_str)
+            stop_watch.feed(close_str)
             all_gen_ids.extend(close_ids)
             n_out += len(close_ids)
             stats.salvaged = True
