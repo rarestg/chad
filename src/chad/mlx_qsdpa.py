@@ -1502,13 +1502,31 @@ def _sliced_causal(queries, kd, vd, scale):
     return mx.concatenate(outs, axis=2)
 
 
-def installed() -> bool:
-    """True when mlx_lm's attention helper is this module's fused-kernel patch."""
+def _sdpa_module():
+    """The mlx_lm module that exposes `scaled_dot_product_attention`, or None.
+
+    mlx-lm <0.32.3 kept it in `mlx_lm.models.base`; 0.32.3 moved it to
+    `mlx_lm.layers.attention`."""
     try:
         from mlx_lm.models import base as lm_base
+        from mlx_lm.models.base import scaled_dot_product_attention as _  # noqa: F401
+        return lm_base
     except ImportError:
-        return False
-    return lm_base.scaled_dot_product_attention is _patched_sdpa
+        pass
+    try:
+        from mlx_lm.layers import attention as lm_attn
+        from mlx_lm.layers.attention import (
+            scaled_dot_product_attention as _2,  # noqa: F401
+        )
+        return lm_attn
+    except ImportError:
+        return None
+
+
+def installed() -> bool:
+    """True when mlx_lm's attention helper is this module's fused-kernel patch."""
+    mod = _sdpa_module()
+    return mod is not None and mod.scaled_dot_product_attention is _patched_sdpa
 
 
 def prefill_sliced() -> bool:
@@ -1529,18 +1547,20 @@ def install(kernel_ok: Callable[[], bool] = kernel_healthy) -> bool:
         return False
     try:
         import mlx.core as mx  # noqa: F401
-        from mlx_lm.models import base as lm_base
         from mlx_lm.models.cache import QuantizedKVCache
     except ImportError:
+        return False
+    sdpa_mod = _sdpa_module()
+    if sdpa_mod is None:
         return False
     if not kernel_ok():
         log.warning("QSDPA disabled: numeric self-check failed; stock quantized "
                     "attention stays in place")
         return False
-    if lm_base.scaled_dot_product_attention is _patched_sdpa:
+    if sdpa_mod.scaled_dot_product_attention is _patched_sdpa:
         return True  # already installed
 
-    stock = lm_base.scaled_dot_product_attention
+    stock = sdpa_mod.scaled_dot_product_attention
 
     def patched(queries, keys, values, cache, scale, mask=None, sinks=None):
         if sinks is None and type(cache) is QuantizedKVCache:
@@ -1577,12 +1597,12 @@ def install(kernel_ok: Callable[[], bool] = kernel_healthy) -> bool:
         return stock(queries, keys, values, cache=cache, scale=scale,
                      mask=mask, sinks=sinks)
 
-    lm_base.scaled_dot_product_attention = patched
+    sdpa_mod.scaled_dot_product_attention = patched
     _patched_sdpa = patched
     # models import the helper by name at module load; rebind any that did.
     import sys
     for mod_name, mod in list(sys.modules.items()):
-        if (mod_name.startswith("mlx_lm.models.")
+        if (mod_name.startswith(("mlx_lm.models.", "mlx_lm.layers."))
                 and getattr(mod, "scaled_dot_product_attention", None) is stock):
             setattr(mod, "scaled_dot_product_attention", patched)
     log.info("QSDPA installed: fused quantized-KV decode attention")

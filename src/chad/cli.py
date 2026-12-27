@@ -324,7 +324,8 @@ def ram_aware_ctx_limit(eff_ctx, budget_bytes, active_bytes, kv_bytes_per_token,
     return max(floor, min(eff_ctx - gen_margin, ram_ctx))
 
 
-def _compute_ctx_limit(eng):
+def _compute_ctx_limit(eng, *, active_bytes=None, budget_bytes=None,
+                       host_avail_bytes=None):
     """The auto-compaction threshold for a loaded engine. On this non-trimmable hybrid
     cache, compaction forces a full body re-prefill (~79 % of all prefill), so
     we compact as rarely as RAM safely allows: size the trigger from the live Metal
@@ -334,22 +335,31 @@ def _compute_ctx_limit(eng):
     back to the old fixed cap if the memory APIs or the KV measurement are unavailable.
     Needs eng.load() to have run (reads effective_ctx + kv_bytes_per_token)."""
     ctx_limit = _env_int("CHAD_CTX_LIMIT")
-    if not ctx_limit:
+    if not ctx_limit and eng.kv_bytes_per_token:
         try:
-            import mlx.core as mx
+            if active_bytes is None or budget_bytes is None:
+                import mlx.core as mx
+                if active_bytes is None:
+                    active_bytes = mx.get_active_memory()
+                if budget_bytes is None:
+                    budget_bytes = mx.device_info()["max_recommended_working_set_size"]
             # Subtract the resident KV from active so a LIVE recheck (mid-session,
             # cache already grown) measures the same model floor the startup call
             # does — otherwise the limit would shrink as the cache approaches it.
-            active_floor = (mx.get_active_memory()
-                            - eng.kv_bytes_per_token * eng.resident_tokens)
+            active_floor = active_bytes - eng.kv_bytes_per_token * eng.resident_tokens
             from . import mlx_qsdpa
-            transient = prefill_transient_bytes(eng.kv_bits, mlx_qsdpa.prefill_sliced())
+            # Qwen4 runs sparse quantized attention (gguf_qwen4.QuantizedCacheAttention)
+            # with no OOM-rollback copy, so its transient sits at the flat 2 GB floor
+            # rather than the 27B unsliced dense-SDPA floor (4.3 GB).
+            sliced = bool(eng._qwen4) or mlx_qsdpa.prefill_sliced()
+            transient = prefill_transient_bytes(eng.kv_bits, sliced)
+            avail = _host_avail_bytes() if host_avail_bytes is None else host_avail_bytes
             ctx_limit = ram_aware_ctx_limit(
                 eng.effective_ctx,
-                mx.device_info()["max_recommended_working_set_size"],
+                budget_bytes,
                 active_floor, eng.kv_bytes_per_token,
                 safety=_env_float("CHAD_CTX_SAFETY") or 0.975,
-                host_avail_bytes=_host_avail_bytes(),
+                host_avail_bytes=avail,
                 slope_factor=_env_float("CHAD_CTX_SLOPE_FACTOR") or 1.0,
                 transient_bytes=transient)
             # The governor sets the shape of the whole session and used to explain
@@ -357,9 +367,9 @@ def _compute_ctx_limit(eng):
             log.info("GOVERNOR ctx_limit=%s | budget=%.2f GB active=%.2f GB "
                      "transient=%.2f GB host_avail=%.2f GB kv=%.0f B/tok",
                      f"{ctx_limit:,}" if ctx_limit else ctx_limit,
-                     mx.device_info()["max_recommended_working_set_size"] / 1e9,
+                     budget_bytes / 1e9,
                      active_floor / 1e9, transient / 1e9,
-                     (_host_avail_bytes() or 0) / 1e9, eng.kv_bytes_per_token)
+                     (avail or 0) / 1e9, eng.kv_bytes_per_token)
         except Exception:  # noqa: BLE001 — never let memory probing break startup
             ctx_limit = None
     if not ctx_limit:

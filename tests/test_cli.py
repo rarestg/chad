@@ -941,3 +941,51 @@ def test_drafter_bundle_resolution(monkeypatch, tmp_path):
     monkeypatch.setenv("CHAD_DFLASH_PATH", str(tmp_path / "elsewhere"))
     check("env overrides the bundle",
           mlx_dflash.bundle_dir(str(mdir)) == str(tmp_path / "elsewhere"))
+
+
+def test_compute_ctx_limit_qwen4_and_qsdpa_on_mlx_lm_0323(monkeypatch):
+    """Regression: mlx_qsdpa.installed()/prefill_sliced() must not raise AttributeError
+    on mlx-lm 0.32.3 (where scaled_dot_product_attention moved to mlx_lm.layers.attention),
+    and Qwen4 must use the flat 2 GB transient floor rather than falling back to 120k."""
+    from types import SimpleNamespace
+
+    from chad import mlx_qsdpa
+
+    monkeypatch.delenv("CHAD_CTX_LIMIT", raising=False)
+    monkeypatch.delenv("CHAD_CTX_SAFETY", raising=False)
+    monkeypatch.delenv("CHAD_CTX_SLOPE_FACTOR", raising=False)
+
+    # Neither installed() nor prefill_sliced() may raise AttributeError.
+    assert isinstance(mlx_qsdpa.installed(), bool)
+    assert isinstance(mlx_qsdpa.prefill_sliced(), bool)
+
+    eng_q4 = SimpleNamespace(
+        effective_ctx=1_048_576, kv_bytes_per_token=17_600.0,
+        resident_tokens=0, kv_bits=8, _qwen4=True,
+    )
+
+    # 32 GB Mac running 4-bit MLX Qwen4 (~20.35 GB active, 17,600 B/tok 8-bit KV):
+    # must compute the real ~214k RAM-aware limit, not the hardcoded 120k fallback.
+    lim_32 = cli._compute_ctx_limit(
+        eng_q4,
+        active_bytes=int(20.35e9),
+        budget_bytes=int(26.80e9),
+        host_avail_bytes=int(16.0e9),
+    )
+    assert lim_32 > 200_000, lim_32
+
+    # 24 GB Mac running UD-IQ2_M (~15.1 GB active, 19.07 GB working set):
+    # must cap around ~85k (not silently fall back to 120k or slam to 8,192).
+    lim_24 = cli._compute_ctx_limit(
+        eng_q4,
+        active_bytes=int(15.1e9),
+        budget_bytes=int(19.07e9),
+        host_avail_bytes=int(6.0e9),
+    )
+    assert 70_000 < lim_24 < 100_000, lim_24
+
+    # Remote backend (kv_bytes_per_token == 0): cleanly uses 120k cap without touching MLX.
+    eng_remote = SimpleNamespace(
+        effective_ctx=262_144, kv_bytes_per_token=0.0, resident_tokens=0, kv_bits=None,
+    )
+    assert cli._compute_ctx_limit(eng_remote) == 120_000
