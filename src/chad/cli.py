@@ -373,7 +373,11 @@ def _compute_ctx_limit(eng, *, active_bytes=None, budget_bytes=None,
         except Exception:  # noqa: BLE001 — never let memory probing break startup
             ctx_limit = None
     if not ctx_limit:
-        ctx_limit = min(max(4096, eng.effective_ctx - 2048), 120_000)  # old fixed cap
+        from .base_engine import is_chat_engine
+        if is_chat_engine(eng) and eng.effective_ctx > 0:
+            ctx_limit = max(4096, eng.effective_ctx - 2048)
+        else:
+            ctx_limit = min(max(4096, eng.effective_ctx - 2048), 120_000)  # old fixed cap
     return ctx_limit
 
 
@@ -486,10 +490,9 @@ HOST = Host()
 def _preflight(backend="mlx", *, host: Host = HOST):
     """chad's default in-process engine runs only on Apple Silicon — MLX has no CPU/CUDA
     build. Hard-stop with a human message instead of letting `uv sync`/import fail
-    cryptically elsewhere. The remote backend (`--backend llama`) loads NO MLX —
-    only a tokenizer plus HTTP — so it runs anywhere (e.g. inside a Linux
-    container reaching a remote server); skip the Apple-Silicon gate for it."""
-    if backend == "llama":
+    cryptically elsewhere. Remote backends (`--backend llama`, `--backend openai`) load
+    NO MLX, so they run anywhere; skip the Apple-Silicon gate for them."""
+    if backend in ("llama", "openai"):
         return
     system, machine = host.platform_id()
     if system != "Darwin" or machine != "arm64":
@@ -497,7 +500,7 @@ def _preflight(backend="mlx", *, host: Host = HOST):
             "chad: requires an Apple Silicon Mac (arm64 macOS).\n"
             f"  detected: {system} {machine or '?'}\n"
             "  MLX ships no CPU/CUDA build — there is no supported non-Apple path.\n"
-            "  (For a remote engine on this host, use --backend llama.)\n")
+            "  (For a remote engine on this host, use --backend llama or --backend openai.)\n")
         sys.exit(1)
 
 
@@ -903,23 +906,31 @@ def _agent_parser():
                     help="soft-cap each step's <think> run at N tokens, then force-close "
                          "it and continue (escalates when stuck); off by default. Also "
                          "settable via CHAD_THINK_BUDGET.")
+    ap.add_argument("--reasoning-effort", dest="reasoning_effort", default=None,
+                    help="reasoning effort level forwarded to the chat template or "
+                         "OpenAI backend (e.g. low, medium, high, xhigh). Also "
+                         "CHAD_REASONING_EFFORT.")
+    ap.add_argument("--ctx-limit", type=int, default=None, dest="ctx_limit",
+                    help="override auto-compaction context trigger in tokens. Also "
+                         "CHAD_CTX_LIMIT.")
     # The unattended-run governor cluster (think ceiling, turn budgets, auto-continue,
     # review pass) is env-only: CHAD_THINK_CEILING / CHAD_TURN_BUDGET_TOKENS /
     # CHAD_TURN_BUDGET_S / CHAD_AUTO_CONTINUE / CHAD_REVIEW_PASS. The only thing that ever
     # sets them is an automated runner, which already builds a CHAD_* env dict, and five
     # knobs no interactive user has wanted were most of what made `--help` unreadable.
     # Backend selection. Default 'mlx' is the in-process engine and the whole point of
-    # chad; 'llama' drives a llama.cpp server's raw /completion with token-id prompts +
-    # real cache telemetry (see completion_engine.py) — the arm used when chad runs inside
-    # a Linux container against a remote server. The MLX path below is untouched
-    # when --backend is unset.
-    ap.add_argument("--backend", choices=("mlx", "llama"), default="mlx",
-                    help="inference backend: 'mlx' (default, in-process KV cache) or "
-                         "'llama' (llama.cpp raw /completion, token-id prompts, remote "
-                         "server). The remote backend requires --base-url.")
+    # chad; 'llama' drives a llama.cpp server's raw /completion with token-id prompts;
+    # 'openai' drives any OpenAI-compatible /v1/chat/completions server (Splash, oMLX,
+    # vLLM, etc.). The MLX path below is untouched when --backend is unset.
+    ap.add_argument("--backend", choices=("mlx", "llama", "openai"), default="mlx",
+                    help="inference backend: 'mlx' (default, in-process KV cache), "
+                         "'llama' (llama.cpp raw /completion, token-id prompts), or "
+                         "'openai' (OpenAI /v1/chat/completions, e.g. Splash/oMLX). "
+                         "Remote backends require --base-url.")
     ap.add_argument("--base-url", dest="base_url", default=None,
                     help="remote-backend base URL: for --backend llama the llama-server "
-                         "origin (e.g. http://<host>:8081, also CHAD_LLAMA_BASE_URL).")
+                         "origin (CHAD_LLAMA_BASE_URL); for --backend openai the server "
+                         "origin or /v1 root (CHAD_OPENAI_BASE_URL / OPENAI_BASE_URL).")
     ap.add_argument("--tokenizer", dest="tokenizer", default=None,
                     help="HF repo/dir whose tokenizer to load for a remote backend, when the "
                          "served model id has no tokenizer files (e.g. a GGUF repo). Must "
@@ -953,11 +964,11 @@ def _reject_conflicts(ap: argparse.ArgumentParser, args: argparse.Namespace) -> 
         ap.error("-c resumes the most recent session and --resume asks which: choose one")
     if args.repl and task:
         ap.error("a task runs once and exits; --repl is interactive. Drop one of them")
-    if args.backend != "llama":
+    if args.backend == "mlx":
         for flag, value in (("--base-url", args.base_url), ("--tokenizer", args.tokenizer),
                             ("--api-key-env", args.api_key_env)):
             if value:
-                ap.error(f"{flag} only applies with --backend llama")
+                ap.error(f"{flag} only applies with --backend llama or --backend openai")
 
 
 def _prove_parser():
@@ -969,7 +980,7 @@ def _prove_parser():
     # Hidden, and rejected by prove.run: without it `chad prove --backend llama` would
     # die on "unrecognized arguments" instead of explaining why proving a remote server
     # is incoherent.
-    ap.add_argument("--backend", choices=("mlx", "llama"), default="mlx",
+    ap.add_argument("--backend", choices=("mlx", "llama", "openai"), default="mlx",
                     help=argparse.SUPPRESS)
     return ap
 
@@ -1075,13 +1086,24 @@ def _main(argv, host, load_backend, interrupt):
     # their __init__ reads, so the flag works on every entrypoint, not just headless.
     if args.think_budget is not None:
         os.environ["CHAD_THINK_BUDGET"] = str(args.think_budget)
+    if args.reasoning_effort is not None:
+        os.environ["CHAD_REASONING_EFFORT"] = args.reasoning_effort
+    if args.ctx_limit is not None:
+        os.environ["CHAD_CTX_LIMIT"] = str(args.ctx_limit)
     # The wall budget is read here as well as in Agent.__init__ because the one-shot
     # relaunch/review logic below does its own arithmetic against it (how much of the
     # TASK deadline is left), not just per-turn enforcement.
     turn_budget_s = config.env_float("CHAD_TURN_BUDGET_S")
     task = args.task or args.prompt_flag
     # --model / CHAD_MODEL, else the shipped default; local-dir-preferred, HF fallback.
-    model_id, why = _pick_model(args.model, host=host)
+    # For --backend openai, pass raw model name (or "auto" to discover from /v1/models)
+    # without local-GGUF resolution or MLX RAM warnings.
+    if args.backend == "openai":
+        model_id = (args.model or config.env_str("CHAD_OPENAI_MODEL")
+                    or config.env_str("CHAD_MODEL") or "auto")
+        why = "openai"
+    else:
+        model_id, why = _pick_model(args.model, host=host)
 
     # Advanced, rarely-touched knobs live in env vars to keep the CLI sane:
     #   CHAD_MAX_CONTEXT       YaRN-extend the window (e.g. 131072 for 128k)
@@ -1124,6 +1146,24 @@ def _main(argv, host, load_backend, interrupt):
                                effective_ctx=max_context or 0)
         sys.stderr.write(f"backend={args.backend} · base_url={base_url} · model={model_id} "
                          f"(tokenizer local, generation proxied) ...\n")
+    elif args.backend == "openai":
+        tokenizer_id = args.tokenizer or config.env_str("CHAD_TOKENIZER")
+        key_env = args.api_key_env or "OPENAI_API_KEY"
+        api_key = os.environ.get(key_env, "")
+        from .openai_engine import OpenAIEngine
+        base_url = (args.base_url or config.env_str("CHAD_OPENAI_BASE_URL")
+                    or config.env_str("OPENAI_BASE_URL"))
+        if not base_url:
+            sys.stderr.write("chad --backend openai needs --base-url (or "
+                             "CHAD_OPENAI_BASE_URL / OPENAI_BASE_URL), "
+                             "e.g. http://127.0.0.1:8000\n")
+            sys.exit(1)
+        _resolved_base_url = base_url
+        eng = OpenAIEngine(model_id=model_id, base_url=base_url, api_key=api_key,
+                           tokenizer_id=tokenizer_id,
+                           effective_ctx=max_context or 0)
+        sys.stderr.write(f"backend={args.backend} · base_url={base_url} · model={model_id} "
+                         "(OpenAI chat completions, generation proxied) ...\n")
     else:
         # first-run download-on-consent if it's an uncached HF repo
         _ensure_model(model_id, host=host)
@@ -1343,27 +1383,35 @@ def _main(argv, host, load_backend, interrupt):
                      should_stop=stop.requested, clear_stop=stop.clear, resume_kv=resume_kv,
                      resume_meta=resume_meta)
     else:
-        from .engine import peek_context_window
         _maybe_home_dir_note()
-        # Cheap config-only window for the banner + a provisional compaction limit, both
-        # shown instantly; `finalize` runs the real load on the TUI's background thread and
-        # returns (load_s, ctx_limit) once weights are in.
-        window = peek_context_window(model_id, max_context)
-        # The banner states the EFFECTIVE window — what the RAM governor will hand this
-        # session — not the model's native one. On a box where the two differ by 2.5x,
-        # advertising the native number is advertising context the run cannot spend.
-        provisional = ctx_limit or _env_int("CHAD_CTX_LIMIT") \
-            or peek_ctx_limit(model_id, window) \
-            or min(max(4096, (window or 32768) - 2048), 120_000)
+        if background:
+            from .engine import peek_context_window
+            # Cheap config-only window for the banner + a provisional compaction limit, both
+            # shown instantly; `finalize` runs the real load on the TUI's background thread and
+            # returns (load_s, ctx_limit) once weights are in.
+            window = peek_context_window(model_id, max_context)
+            # The banner states the EFFECTIVE window — what the RAM governor will hand this
+            # session — not the model's native one. On a box where the two differ by 2.5x,
+            # advertising the native number is advertising context the run cannot spend.
+            provisional = ctx_limit or _env_int("CHAD_CTX_LIMIT") \
+                or peek_ctx_limit(model_id, window) \
+                or min(max(4096, (window or 32768) - 2048), 120_000)
 
-        def finalize():
-            load_s = eng.load()
-            return load_s, _compute_ctx_limit(eng)
+            def finalize():
+                load_s = eng.load()
+                return load_s, _compute_ctx_limit(eng)
 
-        backend.tui(eng, provisional, mode=start_mode, thinking=thinking, resume=resume,
-                    ctx_window=provisional, native_ctx=window, finalize=finalize,
-                    ctx_limit_fn=ctx_limit_fn, resume_kv=resume_kv, resume_meta=resume_meta,
-                    describe_load_error=lambda e: model_load_guidance(model_id, e))
+            backend.tui(eng, provisional, mode=start_mode, thinking=thinking, resume=resume,
+                        ctx_window=provisional, native_ctx=window, finalize=finalize,
+                        ctx_limit_fn=ctx_limit_fn, resume_kv=resume_kv, resume_meta=resume_meta,
+                        describe_load_error=lambda e: model_load_guidance(model_id, e))
+        else:
+            window = eng.effective_ctx
+            provisional = ctx_limit or max(4096, window - 2048)
+            backend.tui(eng, provisional, mode=start_mode, thinking=thinking, resume=resume,
+                        ctx_window=provisional, native_ctx=window, finalize=None,
+                        ctx_limit_fn=ctx_limit_fn, resume_kv=resume_kv, resume_meta=resume_meta,
+                        describe_load_error=lambda e: model_load_guidance(model_id, e))
 
 
 if __name__ == "__main__":

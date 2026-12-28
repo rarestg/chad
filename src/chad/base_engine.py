@@ -13,8 +13,14 @@ by a backend that never loads mlx. `GenStats` lives here (not `engine.py`) preci
 the remote adapter can build one without dragging in `mlx.core`.
 """
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Protocol, runtime_checkable
+
+from .tools import JsonValue, ToolSchema
+
+if TYPE_CHECKING:
+    from typing_extensions import TypeIs
 
 # Close-and-continue salvage: the marker injected to force-close a <think> run
 # that has blown past the ceiling, so decoding continues into the ACTION *in the same step*
@@ -353,3 +359,25 @@ class BaseEngine(Protocol):
         configuration is the one that wrote it. False otherwise, with nothing changed —
         the caller then starts cold. A stateless backend always answers False."""
         ...
+
+
+@runtime_checkable
+class ChatEngine(BaseEngine, Protocol):
+    """Optional capability for chat-API backends (e.g. OpenAI `/v1/chat/completions`)
+    that send structured `messages` + `tools` directly instead of token-id prompts."""
+
+    def prepare_chat(
+        self,
+        messages: Sequence[Mapping[str, JsonValue]],
+        tools: Sequence[ToolSchema],
+        thinking: bool,
+        reasoning_effort: Optional[str],
+    ) -> None:
+        """Stash the post-compaction conversation and active tool schemas for the
+        immediately following `generate(...)` call."""
+        ...
+
+
+def is_chat_engine(eng: BaseEngine) -> "TypeIs[ChatEngine]":
+    """Narrow a `BaseEngine` to `ChatEngine` when it implements `prepare_chat`."""
+    return isinstance(eng, ChatEngine)

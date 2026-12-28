@@ -989,3 +989,36 @@ def test_compute_ctx_limit_qwen4_and_qsdpa_on_mlx_lm_0323(monkeypatch):
         effective_ctx=262_144, kv_bytes_per_token=0.0, resident_tokens=0, kv_bits=None,
     )
     assert cli._compute_ctx_limit(eng_remote) == 120_000
+
+
+def test_openai_backend_cli_flags_and_conflicts(monkeypatch, capsys):
+    """--backend openai accepts --base-url, --reasoning-effort, and --ctx-limit without
+    tripping the MLX conflict check, and fails cleanly when --base-url is omitted."""
+    ap = cli._agent_parser()
+    args = ap.parse_args([
+        "--backend", "openai",
+        "--base-url", "http://127.0.0.1:8000",
+        "--reasoning-effort", "medium",
+        "--ctx-limit", "260000",
+        "fix bug",
+    ])
+    cli._reject_conflicts(ap, args)
+    assert args.backend == "openai"
+    assert args.base_url == "http://127.0.0.1:8000"
+    assert args.reasoning_effort == "medium"
+    assert args.ctx_limit == 260000
+
+    # Preflight must allow openai on non-Apple hosts.
+    linux_host = cli.Host(platform_id=lambda: ("Linux", "x86_64"))
+    cli._preflight("openai", host=linux_host)
+
+    # Missing --base-url fails with guidance (exit 1).
+    monkeypatch.delenv("CHAD_OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    with pytest.raises(SystemExit) as ei:
+        cli.main(["--backend", "openai", "hi"], host=linux_host,
+                 load_backend=lambda: cli.Backend(
+                     engine=lambda **k: None, agent=lambda *a, **k: None,
+                     repl=lambda *a, **k: None, tui=lambda *a, **k: None))
+    assert ei.value.code == 1
+    assert "--base-url" in capsys.readouterr().err

@@ -28,7 +28,7 @@ from . import (
     spill,
     syntaxgate,
 )
-from .base_engine import BaseEngine, KVCheckpointRef
+from .base_engine import BaseEngine, KVCheckpointRef, is_chat_engine
 from .diag import args_preview, log, redact, result_preview
 from .prompt import (
     build_system_prompt,
@@ -1415,6 +1415,14 @@ class Agent:
             # has no <think> to salvage). None => the engine path is byte-identical to
             # a run with the ceiling off.
             step_ceiling = self.think_ceiling if (self.think_ceiling and step_thinking) else None
+            if is_chat_engine(self.engine):
+                effort_val = self._template_extra(step_thinking).get("reasoning_effort")
+                self.engine.prepare_chat(
+                    self.messages,
+                    self._active_schemas(),
+                    thinking=step_thinking,
+                    reasoning_effort=effort_val if isinstance(effort_val, str) else None,
+                )
             text, stats = self.engine.generate(
                 prompt_ids, max_tokens=self.max_gen_tokens, on_token=on_token,
                 should_stop=self._should_stop, on_prefill=on_prefill,
